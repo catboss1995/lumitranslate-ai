@@ -1,0 +1,8 @@
+node_modules/
+dist/
+release/
+hf-lens/
+.vite/
+*.local
+*.log
+.DS_Store
