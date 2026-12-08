@@ -1,4 +1,10 @@
-import type { ApiResponse, RuntimeRequest, TabRequest } from './types';
+import type {
+  ApiResponse,
+  RuntimeRequest,
+  StreamPortEvent,
+  StreamPortRequest,
+  TabRequest,
+} from './types';
 
 export function sendRuntimeMessage<T = unknown>(
   message: RuntimeRequest
@@ -29,6 +35,84 @@ export function sendRuntimeMessage<T = unknown>(
       });
     }
   });
+}
+
+export interface StreamHandlers {
+  onDelta?: (chunk: string, accumulated: string) => void;
+  onItem?: (id: number, translated: string) => void;
+  onDone?: (meta: {
+    text?: string;
+    usedModel: string;
+    latencyMs: number;
+    cached?: boolean;
+  }) => void;
+  onError?: (error: string, code?: string) => void;
+}
+
+/**
+ * Opens a streaming Port to the background service worker for instant token/item streaming.
+ * Returns an abort function to cancel immediately.
+ */
+export function openTranslationStream(
+  request: StreamPortRequest,
+  handlers: StreamHandlers
+): () => void {
+  let closed = false;
+  let accumulated = '';
+  let port: chrome.runtime.Port | null = null;
+
+  try {
+    port = chrome.runtime.connect({ name: 'lumi-stream' });
+  } catch (err) {
+    handlers.onError?.(
+      err instanceof Error ? err.message : '無法建立串流連線，請重新整理頁面。'
+    );
+    return () => {};
+  }
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      port?.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+
+  port.onMessage.addListener((msg: StreamPortEvent) => {
+    if (closed) return;
+    if (msg.event === 'delta') {
+      accumulated += msg.text;
+      handlers.onDelta?.(msg.text, accumulated);
+    } else if (msg.event === 'item') {
+      handlers.onItem?.(msg.id, msg.translated);
+    } else if (msg.event === 'done') {
+      handlers.onDone?.({
+        text: msg.text ?? accumulated,
+        usedModel: msg.usedModel,
+        latencyMs: msg.latencyMs,
+        cached: msg.cached,
+      });
+      cleanup();
+    } else if (msg.event === 'error') {
+      handlers.onError?.(msg.error, msg.code);
+      cleanup();
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (!closed) {
+      closed = true;
+      const errMsg = chrome.runtime.lastError?.message;
+      if (errMsg) {
+        handlers.onError?.(errMsg);
+      }
+    }
+  });
+
+  port.postMessage(request);
+  return cleanup;
 }
 
 export function sendTabMessage<T = unknown>(

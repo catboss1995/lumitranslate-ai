@@ -1,11 +1,19 @@
-import { sendRuntimeMessage } from '../shared/messaging';
+import { openTranslationStream, sendRuntimeMessage } from '../shared/messaging';
 import {
   getLanguageByCode,
   QUICK_FOREIGN_LANG_CODES,
   SUPPORTED_LANGUAGES,
   type ExtensionSettings,
   type TranslateTextResponseData,
+  type TranslationStyle,
 } from '../shared/types';
+
+const INPUT_TONES: Array<{ id: TranslationStyle; label: string }> = [
+  { id: 'natural', label: '自然' },
+  { id: 'business', label: '商務禮貌' },
+  { id: 'casual', label: '親切口語' },
+  { id: 'technical', label: '技術精準' },
+];
 
 type EditableElement = HTMLInputElement | HTMLTextAreaElement | HTMLElement;
 
@@ -18,13 +26,21 @@ export class InputTranslatorController {
   private activeTarget: EditableElement | null = null;
   private triggerEl: HTMLButtonElement | null = null;
   private cardEl: HTMLDivElement | null = null;
+  private resultTextEl: HTMLDivElement | null = null;
+  private toastEl: HTMLDivElement | null = null;
+  private toastTimer: number | null = null;
 
   private currentTargetLang: string;
+  private currentTone: TranslationStyle = 'natural';
   private currentSourceText = '';
   private currentTranslated = '';
   private currentMeta = '';
   private appliedOriginalText: string | null = null;
-  private requestSeq = 0;
+  private abortStream: (() => void) | null = null;
+
+  // Triple-space instant translate tracker (Immersive Translate favorite!)
+  private spaceTimes: number[] = [];
+  private isTripleTranslating = false;
 
   constructor(shadow: ShadowRoot, settings: ExtensionSettings) {
     this.shadow = shadow;
@@ -33,7 +49,7 @@ export class InputTranslatorController {
     this.bindEvents();
   }
 
-  updateSettings(settings: ExtensionSettings): void {
+  public updateSettings(settings: ExtensionSettings): void {
     this.settings = settings;
     this.currentTargetLang = settings.inputTargetLang || 'en';
     if (!settings.showInputButton) {
@@ -94,6 +110,36 @@ export class InputTranslatorController {
           this.activeTarget = editable;
           void this.translateActiveInput();
         }
+        return;
+      }
+
+      // Triple-Space instant translate-and-replace!
+      if (
+        this.settings.enableTripleSpace &&
+        e.key === ' ' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.isComposing
+      ) {
+        const editable = this.findEditableElement(document.activeElement);
+        if (!editable) return;
+
+        const now = Date.now();
+        this.spaceTimes = this.spaceTimes.filter((t) => now - t < 750);
+        this.spaceTimes.push(now);
+
+        if (this.spaceTimes.length >= 3) {
+          this.spaceTimes = [];
+          const currentVal = this.readEditableValue(editable).trim();
+          if (currentVal.length >= 2 && !this.isTripleTranslating) {
+            e.preventDefault();
+            this.activeTarget = editable;
+            void this.runTripleSpaceInstantReplace(editable, currentVal);
+          }
+        }
+      } else if (e.key !== 'Shift' && e.key !== 'Process') {
+        this.spaceTimes = [];
       }
     });
 
@@ -114,14 +160,93 @@ export class InputTranslatorController {
     });
   }
 
+  private async runTripleSpaceInstantReplace(
+    el: EditableElement,
+    originalText: string
+  ): Promise<void> {
+    this.isTripleTranslating = true;
+    const lang = getLanguageByCode(this.currentTargetLang);
+    this.showToast(`⚡ 三連空白翻譯中 → ${lang.label}...`, null);
+
+    try {
+      const res = await sendRuntimeMessage<TranslateTextResponseData>({
+        type: 'TRANSLATE_TEXT',
+        text: originalText,
+        targetLang: this.currentTargetLang,
+        style: this.settings.style,
+      });
+
+      if (res.ok && res.data.translated) {
+        this.writeEditableValue(el, res.data.translated);
+        const speed = res.data.cached
+          ? '快取'
+          : `${res.data.usedModel} · ${res.data.latencyMs}ms`;
+        this.showToast(`✓ 已翻成 ${lang.label}（${speed}）`, () => {
+          this.writeEditableValue(el, originalText);
+          this.hideToast();
+        });
+      } else if (!res.ok) {
+        this.showToast(`翻譯失敗：${res.error}`, null);
+      }
+    } finally {
+      this.isTripleTranslating = false;
+    }
+  }
+
+  private showToast(message: string, onUndo: (() => void) | null): void {
+    this.hideToast();
+    const toast = document.createElement('div');
+    toast.className = 'lumi-toast';
+
+    const span = document.createElement('span');
+    span.textContent = message;
+    toast.appendChild(span);
+
+    if (onUndo) {
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'lumi-pill-btn';
+      undoBtn.textContent = '還原原文';
+      undoBtn.addEventListener('click', onUndo);
+      toast.appendChild(undoBtn);
+    }
+
+    this.shadow.appendChild(toast);
+    this.toastEl = toast;
+
+    this.toastTimer = window.setTimeout(() => {
+      this.hideToast();
+    }, onUndo ? 5500 : 3000);
+  }
+
+  private hideToast(): void {
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.toastEl) {
+      this.toastEl.remove();
+      this.toastEl = null;
+    }
+  }
+
   private isInsideShadowHost(target: EventTarget | null): boolean {
     if (!(target instanceof Node)) return false;
     return target === this.shadow.host || this.shadow.host.contains(target);
   }
 
+  private isCodeEditor(el: Element): boolean {
+    return Boolean(
+      el.closest(
+        '.monaco-editor, .cm-editor, .CodeMirror, .ace_editor, .ProseMirror code, pre, code'
+      )
+    );
+  }
+
   private findEditableElement(target: EventTarget | null): EditableElement | null {
     if (!(target instanceof Element)) return null;
     if (this.isInsideShadowHost(target)) return null;
+    if (this.isCodeEditor(target)) return null;
 
     if (target instanceof HTMLTextAreaElement) {
       if (target.readOnly || target.disabled) return null;
@@ -170,7 +295,6 @@ export class InputTranslatorController {
       return;
     }
 
-    // ContentEditable (Gmail, X, Discord, Slack, Notion, YouTube, etc.)
     const selection = window.getSelection();
     if (selection) {
       const range = document.createRange();
@@ -210,7 +334,7 @@ export class InputTranslatorController {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'lumi-input-trigger';
-      btn.title = '將輸入框內容翻譯成他國語言（快捷鍵 Alt+Q）';
+      btn.title = '將輸入框內容翻譯成他國語言（Alt+Q 或連按三次空白鍵）';
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -242,7 +366,10 @@ export class InputTranslatorController {
     }
     btn.style.display = 'inline-flex';
     const width = btn.offsetWidth || 78;
-    const left = Math.max(8, Math.min(rect.right - width - 6, window.innerWidth - width - 8));
+    const left = Math.max(
+      8,
+      Math.min(rect.right - width - 6, window.innerWidth - width - 8)
+    );
     const top = Math.max(8, Math.min(rect.bottom - 30, window.innerHeight - 34));
     btn.style.left = `${left}px`;
     btn.style.top = `${top}px`;
@@ -256,60 +383,72 @@ export class InputTranslatorController {
   }
 
   public closeCard(): void {
+    this.abortStream?.();
+    this.abortStream = null;
     if (this.cardEl) {
       this.cardEl.remove();
       this.cardEl = null;
+      this.resultTextEl = null;
     }
   }
 
   public async translateActiveInput(): Promise<void> {
     const target =
       this.findEditableElement(document.activeElement) ?? this.activeTarget;
-    if (!target || !document.contains(target)) {
-      return;
-    }
+    if (!target || !document.contains(target)) return;
 
     const text = this.readEditableValue(target).trim();
     if (!text) return;
 
     this.activeTarget = target;
     this.currentSourceText = text;
-    this.currentTranslated = '';
-    this.currentMeta = '';
     this.appliedOriginalText = null;
     this.removeTrigger();
-
-    await this.executeTranslation();
+    this.startStream();
   }
 
-  private async executeTranslation(): Promise<void> {
+  private startStream(): void {
     if (!this.activeTarget) return;
+    this.abortStream?.();
+    this.abortStream = null;
+    this.currentTranslated = '';
+    this.currentMeta = '';
 
-    const seq = ++this.requestSeq;
-    this.renderCard({ state: 'loading' });
+    this.renderCard({ state: 'streaming', text: '' });
 
-    const response = await sendRuntimeMessage<TranslateTextResponseData>({
-      type: 'TRANSLATE_TEXT',
-      text: this.currentSourceText,
-      targetLang: this.currentTargetLang,
-      style: this.settings.style,
-    });
-
-    if (seq !== this.requestSeq || !this.cardEl) return;
-
-    if (response.ok) {
-      this.currentTranslated = response.data.translated;
-      this.currentMeta = response.data.cached
-        ? `⚡ 快取 · ${response.data.usedModel}`
-        : `⚡ ${response.data.usedModel} · ${response.data.latencyMs}ms`;
-      this.renderCard({ state: 'success', translated: response.data.translated });
-    } else {
-      this.renderCard({
-        state: 'error',
-        error: response.error,
-        code: response.code,
-      });
-    }
+    this.abortStream = openTranslationStream(
+      {
+        type: 'STREAM_TRANSLATE_TEXT',
+        text: this.currentSourceText,
+        targetLang: this.currentTargetLang,
+        style: this.currentTone,
+      },
+      {
+        onDelta: (_chunk, accumulated) => {
+          this.currentTranslated = accumulated;
+          if (this.resultTextEl) {
+            this.resultTextEl.textContent = accumulated;
+            const cursor = document.createElement('span');
+            cursor.className = 'lumi-cursor';
+            this.resultTextEl.appendChild(cursor);
+          } else {
+            this.renderCard({ state: 'streaming', text: accumulated });
+          }
+        },
+        onDone: (meta) => {
+          this.abortStream = null;
+          this.currentTranslated = (meta.text || this.currentTranslated).trim();
+          this.currentMeta = meta.cached
+            ? `⚡ 快取 · ${meta.usedModel}`
+            : `⚡ ${meta.usedModel} · ${meta.latencyMs}ms`;
+          this.renderCard({ state: 'success', translated: this.currentTranslated });
+        },
+        onError: (error, code) => {
+          this.abortStream = null;
+          this.renderCard({ state: 'error', error, code });
+        },
+      }
+    );
   }
 
   private positionCard(card: HTMLDivElement): void {
@@ -335,13 +474,13 @@ export class InputTranslatorController {
 
   private renderCard(
     view:
-      | { state: 'loading' }
+      | { state: 'streaming'; text: string }
       | { state: 'success'; translated: string }
       | { state: 'error'; error: string; code?: string }
   ): void {
     const existing = this.cardEl;
     const card = existing ?? document.createElement('div');
-    card.className = 'lumi-card lumi-input-card';
+    card.className = 'lumi-card';
     card.textContent = '';
 
     // Header
@@ -361,14 +500,12 @@ export class InputTranslatorController {
 
     const select = document.createElement('select');
     select.className = 'lumi-select';
-    select.title = '選擇要翻譯成的目標語言';
+    select.title = '選擇目標語言';
     for (const lang of SUPPORTED_LANGUAGES) {
       const opt = document.createElement('option');
       opt.value = lang.code;
       opt.textContent = lang.label;
-      if (lang.code === this.currentTargetLang) {
-        opt.selected = true;
-      }
+      if (lang.code === this.currentTargetLang) opt.selected = true;
       select.appendChild(opt);
     }
     select.addEventListener('change', () => {
@@ -377,7 +514,7 @@ export class InputTranslatorController {
         type: 'SAVE_SETTINGS',
         settings: { inputTargetLang: select.value },
       });
-      void this.executeTranslation();
+      this.startStream();
     });
 
     const closeBtn = document.createElement('button');
@@ -408,9 +545,29 @@ export class InputTranslatorController {
           type: 'SAVE_SETTINGS',
           settings: { inputTargetLang: code },
         });
-        void this.executeTranslation();
+        this.startStream();
       });
       quickBar.appendChild(chip);
+    }
+
+    // Quick writing tone rewrite bar (Business / Polite / Casual / Technical)
+    const toneBar = document.createElement('div');
+    toneBar.className = 'lumi-tone-bar';
+    const toneLbl = document.createElement('span');
+    toneLbl.className = 'lumi-tone-label';
+    toneLbl.textContent = '語氣：';
+    toneBar.appendChild(toneLbl);
+    for (const tone of INPUT_TONES) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `lumi-lang-chip${this.currentTone === tone.id ? ' active' : ''}`;
+      chip.textContent = tone.label;
+      chip.addEventListener('click', () => {
+        if (this.currentTone === tone.id) return;
+        this.currentTone = tone.id;
+        this.startStream();
+      });
+      toneBar.appendChild(chip);
     }
 
     // Body
@@ -419,22 +576,37 @@ export class InputTranslatorController {
 
     const preview = document.createElement('div');
     preview.className = 'lumi-source-preview';
+    preview.style.marginBottom = '8px';
     preview.textContent = `原文：${this.currentSourceText}`;
     body.appendChild(preview);
 
-    if (view.state === 'loading') {
-      const loading = document.createElement('div');
-      loading.className = 'lumi-loading';
-      const spinner = document.createElement('span');
-      spinner.className = 'lumi-spinner';
-      const label = document.createElement('span');
-      label.textContent = '正在使用最快可用模型翻譯...';
-      loading.append(spinner, label);
-      body.appendChild(loading);
+    this.resultTextEl = null;
+
+    if (view.state === 'streaming') {
+      const resultEl = document.createElement('div');
+      resultEl.className = 'lumi-result-text';
+      if (view.text) {
+        resultEl.textContent = view.text;
+        const cursor = document.createElement('span');
+        cursor.className = 'lumi-cursor';
+        resultEl.appendChild(cursor);
+      } else {
+        const loading = document.createElement('div');
+        loading.className = 'lumi-loading';
+        const spinner = document.createElement('span');
+        spinner.className = 'lumi-spinner';
+        const label = document.createElement('span');
+        label.textContent = '串流翻譯中...';
+        loading.append(spinner, label);
+        resultEl.appendChild(loading);
+      }
+      this.resultTextEl = resultEl;
+      body.appendChild(resultEl);
     } else if (view.state === 'success') {
       const resultEl = document.createElement('div');
       resultEl.className = 'lumi-result-text';
       resultEl.textContent = view.translated;
+      this.resultTextEl = resultEl;
       body.appendChild(resultEl);
 
       if (this.currentMeta) {
@@ -467,7 +639,6 @@ export class InputTranslatorController {
         if (!this.activeTarget) return;
         this.appliedOriginalText = this.currentSourceText;
         this.writeEditableValue(this.activeTarget, this.currentTranslated);
-        applyBtn.textContent = '已套用 ✓';
         this.renderCard({ state: 'success', translated: this.currentTranslated });
       });
       leftActions.appendChild(applyBtn);
@@ -517,18 +688,16 @@ export class InputTranslatorController {
       retryBtn.className = 'lumi-action-btn';
       retryBtn.type = 'button';
       retryBtn.textContent = '重試';
-      retryBtn.addEventListener('click', () => {
-        void this.executeTranslation();
-      });
+      retryBtn.addEventListener('click', () => this.startStream());
       leftActions.appendChild(retryBtn);
     }
 
     const hint = document.createElement('span');
     hint.className = 'lumi-footer-hint';
-    hint.textContent = 'Alt+Q';
+    hint.textContent = this.settings.enableTripleSpace ? '連按空白×3 / Alt+Q' : 'Alt+Q';
 
     footer.append(leftActions, hint);
-    card.append(header, quickBar, body, footer);
+    card.append(header, quickBar, toneBar, body, footer);
 
     if (!existing) {
       this.shadow.appendChild(card);

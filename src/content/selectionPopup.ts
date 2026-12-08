@@ -1,8 +1,9 @@
-import { sendRuntimeMessage } from '../shared/messaging';
+import { openTranslationStream, sendRuntimeMessage } from '../shared/messaging';
 import {
+  getLanguageByCode,
   SUPPORTED_LANGUAGES,
+  type CompareEngineResult,
   type ExtensionSettings,
-  type TranslateTextResponseData,
 } from '../shared/types';
 
 interface Coords {
@@ -10,17 +11,24 @@ interface Coords {
   y: number;
 }
 
+type PopupMode = 'translate' | 'explain' | 'compare';
+
 export class SelectionPopupController {
   private readonly shadow: ShadowRoot;
   private settings: ExtensionSettings;
   private triggerEl: HTMLButtonElement | null = null;
   private cardEl: HTMLDivElement | null = null;
+  private resultTextEl: HTMLDivElement | null = null;
+
   private currentText = '';
+  private currentContextSentence = '';
   private currentTargetLang: string;
-  private currentTranslation = '';
+  private currentOutput = '';
   private currentMeta = '';
+  private vocabSaved = false;
+  private mode: PopupMode = 'translate';
   private lastCoords: Coords = { x: 24, y: 24 };
-  private requestSeq = 0;
+  private abortStream: (() => void) | null = null;
 
   constructor(shadow: ShadowRoot, settings: ExtensionSettings) {
     this.shadow = shadow;
@@ -29,7 +37,7 @@ export class SelectionPopupController {
     this.bindEvents();
   }
 
-  updateSettings(settings: ExtensionSettings): void {
+  public updateSettings(settings: ExtensionSettings): void {
     this.settings = settings;
     this.currentTargetLang = settings.targetLang;
     if (!settings.showSelectionButton) {
@@ -39,10 +47,7 @@ export class SelectionPopupController {
 
   private bindEvents(): void {
     document.addEventListener('mouseup', (e) => {
-      // Ignore interactions inside our own Shadow DOM host
       if (this.isInsideShadowHost(e.target)) return;
-
-      // Delay slightly so browser finalizes selection range
       window.setTimeout(() => {
         this.handleSelectionChange(e.clientX, e.clientY);
       }, 10);
@@ -100,10 +105,12 @@ export class SelectionPopupController {
     const range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
     const rect = range?.getBoundingClientRect();
 
-    const x = rect && rect.width > 0 ? Math.min(rect.right, window.innerWidth - 88) : clientX;
+    const x =
+      rect && rect.width > 0 ? Math.min(rect.right, window.innerWidth - 88) : clientX;
     const y = rect && rect.height > 0 ? rect.bottom + 8 : clientY + 12;
 
     this.currentText = text;
+    this.currentContextSentence = this.extractContextSentence(selection.anchorNode, text);
     this.lastCoords = {
       x: Math.max(12, Math.min(x, window.innerWidth - 96)),
       y: Math.max(12, Math.min(y, window.innerHeight - 44)),
@@ -116,7 +123,7 @@ export class SelectionPopupController {
     const btn = document.createElement('button');
     btn.className = 'lumi-trigger';
     btn.type = 'button';
-    btn.title = '使用 LumiTranslate AI 翻譯選取文字';
+    btn.title = '使用 LumiTranslate AI 串流翻譯選取文字';
     btn.textContent = '✦ 翻譯';
     btn.style.left = `${coords.x}px`;
     btn.style.top = `${coords.y}px`;
@@ -130,7 +137,7 @@ export class SelectionPopupController {
       e.preventDefault();
       e.stopPropagation();
       this.removeTrigger();
-      void this.openAndTranslate(this.currentText, coords);
+      void this.openAndRun(this.currentText, coords, 'translate');
     });
 
     this.shadow.appendChild(btn);
@@ -145,9 +152,17 @@ export class SelectionPopupController {
   }
 
   public closeCard(): void {
+    this.abortStream?.();
+    this.abortStream = null;
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
     if (this.cardEl) {
       this.cardEl.remove();
       this.cardEl = null;
+      this.resultTextEl = null;
     }
   }
 
@@ -167,18 +182,33 @@ export class SelectionPopupController {
       }
     } else {
       coords = {
-        x: Math.max(12, (window.innerWidth - 372) / 2),
+        x: Math.max(12, (window.innerWidth - 396) / 2),
         y: 80,
       };
     }
 
     this.removeTrigger();
-    await this.openAndTranslate(text, coords);
+    await this.openAndRun(text, coords, 'translate');
+  }
+
+  private speak(text: string, langCode?: string): void {
+    if (!text.trim() || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      if (langCode) {
+        utter.lang = getLanguageByCode(langCode).speechLang;
+      }
+      utter.rate = 1.0;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // ignore
+    }
   }
 
   private positionCard(card: HTMLDivElement, coords: Coords): void {
-    const cardWidth = Math.min(372, window.innerWidth - 24);
-    const estimatedHeight = card.offsetHeight || 220;
+    const cardWidth = Math.min(396, window.innerWidth - 24);
+    const estimatedHeight = card.offsetHeight || 240;
 
     let left = coords.x;
     if (left + cardWidth > window.innerWidth - 12) {
@@ -195,47 +225,98 @@ export class SelectionPopupController {
     card.style.top = `${top}px`;
   }
 
-  private async openAndTranslate(text: string, coords: Coords): Promise<void> {
-    this.currentText = text;
-    this.currentTranslation = '';
-    this.currentTargetLang = this.settings.targetLang;
-    this.lastCoords = coords;
-
-    this.renderCard({ state: 'loading' }, coords);
-    await this.executeTranslation();
+  private extractContextSentence(node: Node | null, fallback: string): string {
+    const el = node instanceof HTMLElement ? node : node?.parentElement;
+    const block = el?.closest('p, li, blockquote, h1, h2, h3, td, div');
+    const raw = (block?.textContent || fallback).replace(/\s+/g, ' ').trim();
+    return raw.slice(0, 320);
   }
 
-  private async executeTranslation(): Promise<void> {
-    const seq = ++this.requestSeq;
-    this.renderCard({ state: 'loading' }, this.lastCoords);
+  private async openAndRun(
+    text: string,
+    coords: Coords,
+    mode: PopupMode
+  ): Promise<void> {
+    this.currentText = text;
+    this.currentTargetLang = this.settings.targetLang;
+    this.lastCoords = coords;
+    this.mode = mode;
+    this.vocabSaved = false;
+    this.startStream();
+  }
 
-    const response = await sendRuntimeMessage<TranslateTextResponseData>({
-      type: 'TRANSLATE_TEXT',
-      text: this.currentText,
-      targetLang: this.currentTargetLang,
-      style: this.settings.style,
-    });
+  private startStream(): void {
+    this.abortStream?.();
+    this.abortStream = null;
+    this.currentOutput = '';
+    this.currentMeta = '';
 
-    if (seq !== this.requestSeq || !this.cardEl) return;
-
-    if (response.ok) {
-      this.currentTranslation = response.data.translated;
-      this.currentMeta = response.data.cached
-        ? `⚡ 快取 · ${response.data.usedModel}`
-        : `⚡ ${response.data.usedModel} · ${response.data.latencyMs}ms`;
-      this.renderCard({ state: 'success', translated: response.data.translated }, this.lastCoords);
-    } else {
-      this.renderCard(
-        { state: 'error', error: response.error, code: response.code },
-        this.lastCoords
-      );
+    if (this.mode === 'compare') {
+      this.renderCard({ state: 'streaming', text: '' }, this.lastCoords);
+      void sendRuntimeMessage<CompareEngineResult[]>({
+        type: 'COMPARE_TRANSLATE',
+        text: this.currentText,
+        targetLang: this.currentTargetLang,
+        style: this.settings.style,
+      }).then((res) => {
+        if (!this.cardEl || this.mode !== 'compare') return;
+        if (res.ok) {
+          this.renderCard({ state: 'compare', results: res.data }, this.lastCoords);
+        } else {
+          this.renderCard({ state: 'error', error: res.error, code: res.code }, this.lastCoords);
+        }
+      });
+      return;
     }
+
+    this.renderCard({ state: 'streaming', text: '' }, this.lastCoords);
+
+    const req =
+      this.mode === 'explain'
+        ? ({
+            type: 'STREAM_EXPLAIN_TEXT',
+            text: this.currentText,
+            targetLang: this.currentTargetLang,
+          } as const)
+        : ({
+            type: 'STREAM_TRANSLATE_TEXT',
+            text: this.currentText,
+            targetLang: this.currentTargetLang,
+            style: this.settings.style,
+          } as const);
+
+    this.abortStream = openTranslationStream(req, {
+      onDelta: (_chunk, accumulated) => {
+        this.currentOutput = accumulated;
+        if (this.resultTextEl) {
+          this.resultTextEl.textContent = accumulated;
+          const cursor = document.createElement('span');
+          cursor.className = 'lumi-cursor';
+          this.resultTextEl.appendChild(cursor);
+        } else {
+          this.renderCard({ state: 'streaming', text: accumulated }, this.lastCoords);
+        }
+      },
+      onDone: (meta) => {
+        this.abortStream = null;
+        this.currentOutput = (meta.text || this.currentOutput).trim();
+        this.currentMeta = meta.cached
+          ? `⚡ 快取 · ${meta.usedModel}`
+          : `⚡ ${meta.usedModel} · ${meta.latencyMs}ms`;
+        this.renderCard({ state: 'success', text: this.currentOutput }, this.lastCoords);
+      },
+      onError: (error, code) => {
+        this.abortStream = null;
+        this.renderCard({ state: 'error', error, code }, this.lastCoords);
+      },
+    });
   }
 
   private renderCard(
     view:
-      | { state: 'loading' }
-      | { state: 'success'; translated: string }
+      | { state: 'streaming'; text: string }
+      | { state: 'success'; text: string }
+      | { state: 'compare'; results: CompareEngineResult[] }
       | { state: 'error'; error: string; code?: string },
     coords: Coords
   ): void {
@@ -266,14 +347,12 @@ export class SelectionPopupController {
       const opt = document.createElement('option');
       opt.value = lang.code;
       opt.textContent = lang.label;
-      if (lang.code === this.currentTargetLang) {
-        opt.selected = true;
-      }
+      if (lang.code === this.currentTargetLang) opt.selected = true;
       select.appendChild(opt);
     }
     select.addEventListener('change', () => {
       this.currentTargetLang = select.value;
-      void this.executeTranslation();
+      this.startStream();
     });
 
     const closeBtn = document.createElement('button');
@@ -286,28 +365,92 @@ export class SelectionPopupController {
     controls.append(select, closeBtn);
     header.append(brand, controls);
 
+    // Mode tabs: 翻譯 vs ✨ AI 深度解析
+    const tabs = document.createElement('div');
+    tabs.className = 'lumi-tabs';
+
+    const translateTab = document.createElement('button');
+    translateTab.type = 'button';
+    translateTab.className = `lumi-tab-btn${this.mode === 'translate' ? ' active' : ''}`;
+    translateTab.textContent = '⚡ 即時翻譯';
+    translateTab.addEventListener('click', () => {
+      if (this.mode === 'translate') return;
+      this.mode = 'translate';
+      this.startStream();
+    });
+
+    const explainTab = document.createElement('button');
+    explainTab.type = 'button';
+    explainTab.className = `lumi-tab-btn${this.mode === 'explain' ? ' active' : ''}`;
+    explainTab.textContent = '✨ AI 解析';
+    explainTab.addEventListener('click', () => {
+      if (this.mode === 'explain') return;
+      this.mode = 'explain';
+      this.startStream();
+    });
+
+    const compareTab = document.createElement('button');
+    compareTab.type = 'button';
+    compareTab.className = `lumi-tab-btn${this.mode === 'compare' ? ' active' : ''}`;
+    compareTab.textContent = '⚖️ 多引擎對比';
+    compareTab.addEventListener('click', () => {
+      if (this.mode === 'compare') return;
+      this.mode = 'compare';
+      this.startStream();
+    });
+
+    tabs.append(translateTab, explainTab, compareTab);
+
     // Body
     const body = document.createElement('div');
     body.className = 'lumi-card-body';
 
+    const sourceRow = document.createElement('div');
+    sourceRow.className = 'lumi-source-row';
     const preview = document.createElement('div');
     preview.className = 'lumi-source-preview';
     preview.textContent = this.currentText;
-    body.appendChild(preview);
+    const speakSrcBtn = document.createElement('button');
+    speakSrcBtn.type = 'button';
+    speakSrcBtn.className = 'lumi-icon-btn';
+    speakSrcBtn.title = '朗讀原文';
+    speakSrcBtn.textContent = '🔊';
+    speakSrcBtn.addEventListener('click', () => this.speak(this.currentText));
+    sourceRow.append(preview, speakSrcBtn);
+    body.appendChild(sourceRow);
 
-    if (view.state === 'loading') {
-      const loading = document.createElement('div');
-      loading.className = 'lumi-loading';
-      const spinner = document.createElement('span');
-      spinner.className = 'lumi-spinner';
-      const label = document.createElement('span');
-      label.textContent = 'Gemini AI 翻譯中...';
-      loading.append(spinner, label);
-      body.appendChild(loading);
+    this.resultTextEl = null;
+
+    if (view.state === 'streaming') {
+      const resultEl = document.createElement('div');
+      resultEl.className = 'lumi-result-text';
+      if (view.text) {
+        resultEl.textContent = view.text;
+        const cursor = document.createElement('span');
+        cursor.className = 'lumi-cursor';
+        resultEl.appendChild(cursor);
+      } else {
+        const loading = document.createElement('div');
+        loading.className = 'lumi-loading';
+        const spinner = document.createElement('span');
+        spinner.className = 'lumi-spinner';
+        const label = document.createElement('span');
+        label.textContent =
+          this.mode === 'explain'
+            ? 'AI 解析中...'
+            : this.mode === 'compare'
+              ? '並行對比多家免費引擎中...'
+              : 'AI 串流翻譯中...';
+        loading.append(spinner, label);
+        resultEl.appendChild(loading);
+      }
+      this.resultTextEl = resultEl;
+      body.appendChild(resultEl);
     } else if (view.state === 'success') {
       const resultEl = document.createElement('div');
       resultEl.className = 'lumi-result-text';
-      resultEl.textContent = view.translated;
+      resultEl.textContent = view.text;
+      this.resultTextEl = resultEl;
       body.appendChild(resultEl);
 
       if (this.currentMeta) {
@@ -316,6 +459,47 @@ export class SelectionPopupController {
         metaEl.textContent = this.currentMeta;
         body.appendChild(metaEl);
       }
+    } else if (view.state === 'compare') {
+      const list = document.createElement('div');
+      list.className = 'lumi-compare-list';
+      for (const item of view.results) {
+        const box = document.createElement('div');
+        box.className = 'lumi-compare-card';
+
+        const head = document.createElement('div');
+        head.className = 'lumi-compare-head';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = `${item.engineLabel} · ${item.latencyMs}ms`;
+        head.appendChild(nameSpan);
+
+        if (item.ok && item.translated) {
+          const cp = document.createElement('button');
+          cp.type = 'button';
+          cp.className = 'lumi-action-btn';
+          cp.style.padding = '2px 7px';
+          cp.style.fontSize = '11px';
+          cp.textContent = '複製';
+          cp.addEventListener('click', async () => {
+            await navigator.clipboard.writeText(item.translated || '');
+            cp.textContent = '✓';
+            window.setTimeout(() => {
+              cp.textContent = '複製';
+            }, 1200);
+          });
+          head.appendChild(cp);
+        }
+
+        const txt = document.createElement('div');
+        txt.className = item.ok ? 'lumi-result-text' : 'lumi-error';
+        txt.style.fontSize = '13px';
+        txt.textContent = item.ok
+          ? item.translated || ''
+          : item.error || '無法取得譯文';
+
+        box.append(head, txt);
+        list.appendChild(box);
+      }
+      body.appendChild(list);
     } else {
       const errEl = document.createElement('div');
       errEl.className = 'lumi-error';
@@ -335,26 +519,59 @@ export class SelectionPopupController {
       const copyBtn = document.createElement('button');
       copyBtn.className = 'lumi-action-btn primary';
       copyBtn.type = 'button';
-      copyBtn.textContent = '複製譯文';
+      copyBtn.textContent = '複製';
       copyBtn.addEventListener('click', async () => {
         try {
-          await navigator.clipboard.writeText(this.currentTranslation);
+          await navigator.clipboard.writeText(this.currentOutput);
           copyBtn.textContent = '已複製 ✓';
           window.setTimeout(() => {
-            copyBtn.textContent = '複製譯文';
+            copyBtn.textContent = '複製';
           }, 1500);
         } catch {
           copyBtn.textContent = '複製失敗';
         }
       });
       leftActions.appendChild(copyBtn);
+
+      if (this.mode === 'translate') {
+        const speakDstBtn = document.createElement('button');
+        speakDstBtn.className = 'lumi-action-btn';
+        speakDstBtn.type = 'button';
+        speakDstBtn.textContent = '🔊';
+        speakDstBtn.title = '朗讀譯文';
+        speakDstBtn.addEventListener('click', () =>
+          this.speak(this.currentOutput, this.currentTargetLang)
+        );
+        leftActions.appendChild(speakDstBtn);
+
+        const vocabBtn = document.createElement('button');
+        vocabBtn.className = 'lumi-action-btn';
+        vocabBtn.type = 'button';
+        vocabBtn.textContent = this.vocabSaved ? '⭐ 已收生字本' : '☆ 收藏生字';
+        vocabBtn.addEventListener('click', async () => {
+          await sendRuntimeMessage({
+            type: 'ADD_VOCAB',
+            item: {
+              word: this.currentText,
+              translation: this.currentOutput,
+              contextSentence: this.currentContextSentence || this.currentText,
+              pageTitle: document.title || window.location.hostname,
+              pageUrl: window.location.href,
+              targetLang: this.currentTargetLang,
+            },
+          });
+          this.vocabSaved = true;
+          vocabBtn.textContent = '⭐ 已收生字本';
+        });
+        leftActions.appendChild(vocabBtn);
+      }
     }
 
     if (view.state === 'error' && view.code === 'NO_API_KEY') {
       const openOptBtn = document.createElement('button');
       openOptBtn.className = 'lumi-action-btn primary';
       openOptBtn.type = 'button';
-      openOptBtn.textContent = '前往設定免費 API Key';
+      openOptBtn.textContent = '設定免費 API Key';
       openOptBtn.addEventListener('click', () => {
         void sendRuntimeMessage({ type: 'OPEN_OPTIONS' });
         this.closeCard();
@@ -365,9 +582,7 @@ export class SelectionPopupController {
       retryBtn.className = 'lumi-action-btn';
       retryBtn.type = 'button';
       retryBtn.textContent = '重試';
-      retryBtn.addEventListener('click', () => {
-        void this.executeTranslation();
-      });
+      retryBtn.addEventListener('click', () => this.startStream());
       leftActions.appendChild(retryBtn);
     }
 
@@ -380,7 +595,7 @@ export class SelectionPopupController {
     });
 
     footer.append(leftActions, settingsBtn);
-    card.append(header, body, footer);
+    card.append(header, tabs, body, footer);
 
     if (!existing) {
       this.shadow.appendChild(card);

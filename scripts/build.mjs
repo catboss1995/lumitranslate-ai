@@ -11,12 +11,12 @@ const targets = targetArg ? [targetArg.split('=')[1]] : ['chrome', 'firefox'];
 function createManifest(target) {
   const base = {
     manifest_version: 3,
-    name: 'LumiTranslate AI — 免費 Gemini 網頁翻譯助手',
+    name: 'LumiTranslate AI — 免費 Gemini 極速沉浸式翻譯',
     short_name: 'LumiTranslate',
-    version: '1.0.0',
+    version: '3.0.0',
     author: 'LIEN HSI CHEN <catboss.tw@gmail.com>',
     description:
-      '串接 Google Gemini 免費 API 的 AI 瀏覽器翻譯套件：支援劃詞即時翻譯、右鍵選單翻譯、整頁雙語對照翻譯與彈窗快速翻譯。',
+      '超越沉浸式翻譯的跨瀏覽器免費 AI 翻譯套件：12 引擎自動切換、圖片漫畫 OCR 翻譯、AI 整頁摘要、多引擎對比、雙語生字本與三連空白鍵外語改寫。',
     icons: {
       16: 'icons/icon16.png',
       32: 'icons/icon32.png',
@@ -37,7 +37,21 @@ function createManifest(target) {
       open_in_tab: true,
     },
     permissions: ['storage', 'contextMenus', 'activeTab'],
-    host_permissions: ['https://generativelanguage.googleapis.com/*'],
+    host_permissions: [
+      'https://generativelanguage.googleapis.com/*',
+      'https://translate.googleapis.com/*',
+      'https://edge.microsoft.com/*',
+      'https://api-edge.cognitive.microsofttranslator.com/*',
+      'https://api.groq.com/*',
+      'https://api.cerebras.ai/*',
+      'https://openrouter.ai/*',
+      'https://models.inference.ai.azure.com/*',
+      'https://api.mistral.ai/*',
+      'https://api-free.deepl.com/*',
+      'https://api.deepl.com/*',
+      'http://localhost/*',
+      'http://127.0.0.1/*',
+    ],
     content_scripts: [
       {
         matches: ['<all_urls>'],
@@ -120,6 +134,7 @@ async function runBuild() {
         input: {
           popup: path.resolve(ROOT, 'popup.html'),
           options: path.resolve(ROOT, 'options.html'),
+          reader: path.resolve(ROOT, 'reader.html'),
         },
       },
     },

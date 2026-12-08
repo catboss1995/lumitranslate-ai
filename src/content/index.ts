@@ -1,14 +1,16 @@
 import { getSettings, onSettingsChanged } from '../shared/storage';
 import type { ApiResponse, TabRequest } from '../shared/types';
+import { AIDrawerController } from './aiDrawer';
+import { FloatingBallController } from './floatingBall';
 import { InputTranslatorController } from './inputTranslator';
 import { PageTranslatorController } from './pageTranslator';
 import { SelectionPopupController } from './selectionPopup';
 import { SHADOW_STYLES } from './styles';
+import { SubtitleTranslatorController } from './subtitleTranslator';
 
 const HOST_ID = 'lumitranslate-shadow-host';
 
 async function bootstrap(): Promise<void> {
-  // Prevent duplicate initialization on the same document
   if (document.getElementById(HOST_ID)) return;
 
   const host = document.createElement('div');
@@ -32,11 +34,22 @@ async function bootstrap(): Promise<void> {
   const selectionPopup = new SelectionPopupController(shadow, settings);
   const inputTranslator = new InputTranslatorController(shadow, settings);
   const pageTranslator = new PageTranslatorController(shadow, settings);
+  const aiDrawer = new AIDrawerController(shadow, settings);
+  const floatingBall = new FloatingBallController(
+    shadow,
+    pageTranslator,
+    aiDrawer,
+    settings
+  );
+  const subtitleTranslator = new SubtitleTranslatorController(settings);
 
   onSettingsChanged((nextSettings) => {
     selectionPopup.updateSettings(nextSettings);
     inputTranslator.updateSettings(nextSettings);
     pageTranslator.updateSettings(nextSettings);
+    aiDrawer.updateSettings(nextSettings);
+    floatingBall.updateSettings(nextSettings);
+    subtitleTranslator.updateSettings(nextSettings);
   });
 
   chrome.runtime.onMessage.addListener(
@@ -58,11 +71,29 @@ async function bootstrap(): Promise<void> {
           return false;
         }
 
+        case 'CONTENT_TRANSLATE_IMAGE': {
+          aiDrawer.openImageTranslation(message.imageUrl);
+          sendResponse({ ok: true, data: true });
+          return false;
+        }
+
+        case 'CONTENT_SUMMARIZE_PAGE': {
+          aiDrawer.openPageSummary();
+          sendResponse({ ok: true, data: true });
+          return false;
+        }
+
         case 'CONTENT_TOGGLE_PAGE_TRANSLATE': {
           void pageTranslator.toggle().then((status) => {
             sendResponse({ ok: true, data: status });
           });
           return true;
+        }
+
+        case 'CONTENT_SET_THEME': {
+          const status = pageTranslator.setTheme(message.theme);
+          sendResponse({ ok: true, data: status });
+          return false;
         }
 
         case 'CONTENT_RESTORE_PAGE': {
