@@ -5,14 +5,33 @@ $Root = Split-Path -Parent $PSScriptRoot
 $ChromeDist = Join-Path $Root 'dist\chrome'
 $FirefoxDist = Join-Path $Root 'dist\firefox'
 
+function Ensure-Dependencies {
+  if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
+    throw "找不到 Node.js / npm。請先從 https://nodejs.org/ 安裝 Node.js (LTS) 後，再重新執行安裝套件.bat。"
+  }
+  if (-not (Test-Path (Join-Path $Root 'node_modules\vite'))) {
+    Write-Host "`n尚未安裝相依套件，正在自動執行 npm install（首次執行約需 10-30 秒）..." -ForegroundColor Cyan
+    Push-Location $Root
+    try {
+      & npm.cmd install
+      if ($LASTEXITCODE -ne 0) {
+        throw "npm install 失敗，請確認網路連線正常後重試。"
+      }
+    } finally {
+      Pop-Location
+    }
+  }
+}
+
 function Ensure-Build {
   if (-not (Test-Path (Join-Path $ChromeDist 'manifest.json')) -or -not (Test-Path (Join-Path $FirefoxDist 'manifest.json'))) {
+    Ensure-Dependencies
     Write-Host "`n尚未找到建置檔案，正在自動建置擴充功能..." -ForegroundColor Cyan
     Push-Location $Root
     try {
       & npm.cmd run build
       if ($LASTEXITCODE -ne 0) {
-        throw "建置失敗，請確認已安裝 Node.js 並執行過 npm install。"
+        throw "建置失敗，請查看上方錯誤訊息。"
       }
     } finally {
       Pop-Location
@@ -43,6 +62,7 @@ Write-Host ""
 
 $choice = Read-Host "請輸入編號 (1-4)"
 
+try {
 switch ($choice) {
   '1' {
     Ensure-Build
@@ -107,6 +127,7 @@ switch ($choice) {
   }
 
   '4' {
+    Ensure-Dependencies
     Push-Location $Root
     try {
       Write-Host "`n正在建置並打包 Chrome/Edge (.zip) 與 Firefox (.xpi)..." -ForegroundColor Cyan
@@ -125,6 +146,9 @@ switch ($choice) {
   default {
     Write-Host "已取消。"
   }
+}
+} catch {
+  Write-Host "`n[錯誤] $($_.Exception.Message)" -ForegroundColor Red
 }
 
 Write-Host ""
